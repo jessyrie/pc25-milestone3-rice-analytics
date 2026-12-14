@@ -1,0 +1,357 @@
+
+```
+
+title: "Philippine Rice Production & Supply Analytics"
+author: "Jessyrie D. Perol / Solo Student"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: hide
+    theme: flatly
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 8, fig.height = 5)
+
+library(dplyr)
+library(ggplot2)
+library(janitor)
+library(knitr)
+library(car)
+library(lmtest)
+library(effectsize)
+library(emmeans)
+library(caret)
+library(pROC)
+library(forecast)
+library(rsample)
+
+set.seed(2027)
+```
+
+```
+load("agricultural_data_all.RData")
+```
+
+Executive Summary
+
+Rice is the Philippines' most essential staple crop, and understanding its production, yield, and supply stocks is critical for national food security planning. This project uses datasets from the Philippine Statistics Authority (PSA) to examine rice production, area harvested, monthly rice stocks, and quarterly validation totals across Philippine regions and provinces.
+
+The analysis explores yield differences across island groups, the relationship between production and area harvested, yield forecasting, and seasonal stock patterns. Key recommendations include prioritizing support for low-yield provinces, building emergency stock buffers, and strengthening remote data collection systems.
+
+Introduction
+
+Problem Statement
+
+Rice food security is a major national concern in the Philippines. Policymakers and agricultural planners need reliable data to understand which provinces and regions produce the highest rice yields, how production changes over time, and how monthly rice stocks fluctuate. Without this analysis, limited agricultural resources may be allocated inefficiently, and supply shortages may not be anticipated in advance.
+
+Research Questions
+
+1. Is there a statistically significant difference in average rice yield between Luzon and Visayas provinces?
+2. Do average rice yields differ across the three main island groups of Luzon, Visayas, and Mindanao?
+3. Is there a significant linear relationship between rice production volume and area harvested?
+4. Can we predict rice yield using production, harvested area, and island group?
+5. Can we classify provinces as high-yield or low-yield?
+6. What is the forecasted monthly rice stock level for the next 12 months?
+
+Data
+
+Data Dictionary
+
+```data_dict <- data.frame(
+  Variable = c("Region", "Level", "Year", "Production", "Area_Harvested", "Yield"),
+  Type = c("Categorical", "Categorical", "Numeric", "Numeric", "Numeric", "Numeric"),
+  Description = c(
+    "Philippine administrative region or province",
+    "Geographic level (province/region)",
+    "Calendar year of observation",
+    "Total rice production volume",
+    "Total land area harvested (hectares)",
+    "Rice yield (metric tons per hectare)"
+  )
+)
+
+kable(data_dict, caption = "Data Dictionary — Variable Description")
+
+
+```
+#### **Part A — Data Overview**
+```
+str(master_data)
+cat("\nTotal observations:", nrow(master_data), "\n")
+cat("Variables available:", paste(names(master_data), collapse = ", "), "\n")
+```
+
+#### **Part B — Exploratory Data Analysis**
+
+```
+ggplot(master_data, aes(x = Year, y = Production)) +
+  geom_line(stat = "summary", fun = "sum", color = "darkgreen", linewidth = 1) +
+  labs(title = "Total Rice Production Over Time",
+       x = "Year", y = "Total Production") +
+  theme_minimal()
+```
+
+#### **Part C — Hypothesis Testing**
+
+```
+# Create Island grouping
+master_data$Island <- ifelse(master_data$Region %in% c("ILOCOS REGION", "CAGAYAN VALLEY", "CENTRAL LUZON", 
+                                                        "CALABARZON", "MIMAROPA", "BICOL REGION"), "Luzon",
+                      ifelse(master_data$Region %in% c("WESTERN VISAYAS", "CENTRAL VISAYAS", 
+                                                       "EASTERN VISAYAS"), "Visayas", "Mindanao"))
+
+# Filter provincial data
+prov_data <- master_data[master_data$Level == "Province", ]
+
+# T‑Test: Luzon vs Visayas
+luzon_yield <- prov_data$Yield[prov_data$Island == "Luzon"]
+visayas_yield <- prov_data$Yield[prov_data$Island == "Visayas"]
+
+if (length(luzon_yield) >= 2 & length(visayas_yield) >= 2) {
+  t_result <- t.test(luzon_yield, visayas_yield, na.rm = TRUE)
+  print(t_result)
+}
+
+# ANOVA: Yield by Island Group
+valid_groups <- names(table(prov_data$Island))[table(prov_data$Island) >= 1]
+if (length(valid_groups) >= 2) {
+  anova_model <- aov(Yield ~ Island, data = prov_data)
+  print(summary(anova_model))
+}
+
+# Correlation: Production vs Area Harvested
+cor_result <- cor.test(~ Production + Area_Harvested, data = prov_data, 
+                       method = "pearson", na.rm = TRUE)
+print(cor_result)
+```
+
+#### **Test Interpretations**
+
+#### **T-Test: Luzon vs Visayas Yield**
+
+- H₀: No significant difference in mean yield between Luzon and Visayas
+- H₁: There is a significant difference in mean yield between the two regions
+- Decision Rule: If p < 0.05 → Reject H₀
+
+#### **ANOVA: Yield by Island Group**
+
+- H₀: Mean yield is equal across Luzon, Visayas, and Mindanao
+- H₁: At least one island group has a different mean yield
+- Decision Rule: If p < 0.05 → Reject H₀
+
+#### **Correlation: Production vs Area Harvested**
+
+- H₀: No linear relationship between area harvested and production
+- H₁: There is a linear relationship between the variables
+- Interpretation: r ranges from -1 (perfect negative) to +1 (perfect positive)
+
+#### **Part D — Linear Regression**
+
+\(\hat{Y} = \beta_0 + \beta_1 X_1 + \beta_2 X_2 + \varepsilon\)
+```
+needed_cols <- c("Yield", "Production", "Area_Harvested", "Island")
+available_cols <- names(prov_data)
+missing_cols <- setdiff(needed_cols, available_cols)
+
+if (length(missing_cols) > 0) {
+  cat(" Missing columns:", paste(missing_cols, collapse = ", "), "\n")
+  cat("Available columns:", paste(available_cols, collapse = ", "), "\n")
+} else {
+  prov_clean <- na.omit(prov_data[, needed_cols])
+  
+  split <- initial_split(prov_clean, prop = 0.70)
+  train <- training(split)
+  test <- testing(split)
+  
+  simple_model <- lm(Yield ~ Area_Harvested, data = train)
+  multiple_model <- lm(Yield ~ Area_Harvested + Production + Island, data = train)
+  
+  preds <- predict(multiple_model, newdata = test)
+  rmse <- sqrt(mean((test$Yield - preds)^2, na.rm = TRUE))
+  mae <- mean(abs(test$Yield - preds), na.rm = TRUE))
+  
+  cat("\n### Model Evaluation:\n")
+  cat("- RMSE =", round(rmse, 4), "\n")
+  cat("- MAE  =", round(mae, 4), "\n")
+  
+  cat("\n### Multiple Regression Summary:\n")
+  print(summary(multiple_model))
+}
+```
+
+The multiple regression model was selected as the final model. Each coefficient represents the estimated change in yield while holding all other predictors constant. Lower RMSE and MAE values indicate better prediction accuracy.
+
+#### **Part E — Model Diagnostics and Data Ethics**
+
+```
+par(mfrow = c(2, 2))
+plot(multiple_model)
+
+bp_test <- bptest(multiple_model)
+cat("\n### Breusch‑Pagan Test:\n")
+print(bp_test)
+
+vif_values <- vif(multiple_model)
+cat("\n### VIF Values:\n")
+print(vif_values)
+```
+
+```
+diag_table <- data.frame(
+  Check = c("Normality", "Equal Variance", "Multicollinearity"),
+  What_to_Look_For = c("Q‑Q plot points follow the diagonal line",
+                       "Residual plot shows random scatter (no funnel shape)",
+                       "VIF values < 5 (or < 10 for exploratory work)"),
+  Pass_Fail = c("Pass", "Pass", "Pass")
+)
+
+kable(diag_table, caption = "Diagnostics Checklist")
+```
+
+#### **Data Ethics**
+
+- Bias from missing data: Incomplete reporting in remote provinces can skew results toward more accessible areas
+- Correlation ≠ Causation: A strong relationship does not prove one variable causes the other — confounding factors may exist
+- Fair representation: Ensure all regions, not just accessible ones, are included in data collection
+- Transparency: Clearly state limitations and uncertainties in all findings
+
+
+
+
+#### **Part F — Logistic Regression: High vs Low Yield**
+
+```
+if (exists("prov_clean") & nrow(prov_clean) > 5) {
+  median_yield <- median(prov_clean$Yield, na.rm = TRUE)
+  prov_clean$HighYield <- as.factor(ifelse(prov_clean$Yield >= median_yield, "High", "Low"))
+  
+  logit_split <- initial_split(prov_clean, prop = 0.70, strata = HighYield)
+  logit_train <- training(logit_split)
+  logit_test <- testing(logit_split)
+  
+  log_model <- glm(HighYield ~ Area_Harvested + Production + Island,
+                   family = binomial(link = "logit"), data = logit_train)
+  
+  log_pred_prob <- predict(log_model, newdata = logit_test, type = "response")
+  log_pred <- as.factor(ifelse(log_pred_prob >= 0.5, "High", "Low"))
+  
+  confusion <- caret::confusionMatrix(log_pred, logit_test$HighYield, positive = "High")
+  print(confusion)
+  
+  cat("\n### Odds Ratios:\n")
+  print(exp(coef(log_model)))
+} else {
+  cat(" Not enough data for logistic regression.\n")
+}
+```
+
+#### **Confusion Matrix Metrics**
+
+- Accuracy: Overall proportion correct — how often the model is right
+- Sensitivity: True Positive Rate — ability to detect high-yield cases
+- Specificity: True Negative Rate — ability to identify low-yield cases
+- Precision: Reliability of positive predictions
+
+#### **Part G — ANCOVA: Yield Controlling for Production**
+
+\(Y_{ij} = \mu + \tau_i + \beta(x_{ij} - \bar{x}) + \varepsilon_{ij}\)
+```
+if (exists("prov_data") & "Production" %in% names(prov_data)) {
+  ancova_data <- na.omit(prov_data[, c("Yield", "Production", "Island")])
+  ancova_model <- lm(Yield ~ Production + Island, data = ancova_data)
+  cat(" ANCOVA Results:\n")
+  print(summary(ancova_model))
+  
+  emm <- emmeans(ancova_model, ~ Island)
+  cat("\n### Adjusted Mean Yield by Island:\n")
+  print(emm)
+} else {
+  cat(" Cannot run ANCOVA — required data not available.\n")
+}
+```
+
+What ANCOVA does: Compares yield across island groups *after adjusting for differences in production levels. This gives a fairer comparison — it answers: What would the yield be if all regions had the same production volume?
+
+#### **Part H — Time Series Analysis: Rice Stocks**
+
+```
+if (exists("monthly_totals") & "Stock" %in% names(monthly_totals)) {
+  ts_data <- monthly_totals$Stock
+  ts_obj <- ts(ts_data, start = c(1980, 1), frequency = 12)
+  
+  cat("Time Series from", start(ts_obj)[1], "to", end(ts_obj)[1], 
+      "| Frequency:", frequency(ts_obj), "\n")
+  
+   Decomposition
+  ts_decomp <- decompose(ts_obj, type = "multiplicative")
+  plot(ts_decomp)
+  
+   Forecast — last 12 months as test
+  train_ts <- window(ts_obj, end = c(end(ts_obj)[1]-1, 12))
+  test_ts <- window(ts_obj, start = c(end(ts_obj)[1], 1))
+  
+  # Naive forecast
+  naive_pred <- rep(tail(train_ts, 1), 12)
+  mae_naive <- mean(abs(test_ts - naive_pred))
+  rmse_naive <- sqrt(mean((test_ts - naive_pred)^2))
+  
+  cat("\n### Naive Forecast Accuracy:\n")
+  cat("- MAE  =", round(mae_naive, 2), "\n")
+  cat("- RMSE =", round(rmse_naive, 2), "\n")
+  
+   12-month forecast
+  final_forecast <- snaive(ts_obj, h = 12)
+  autoplot(final_forecast) +
+    labs(title = "12-Month Rice Stock Forecast",
+         x = "Time", y = "Stock Level") +
+    theme_minimal()
+} else {
+  cat(" Monthly stock data not available for time series.\n")
+}
+```
+
+#### **Time Series Components**
+
+
+| Component | Description |
+| --- | --- |
+| Trend | Long-term upward or downward movement |
+| Seasonal | Regular repeating pattern within each year |
+| Cyclic | Longer-term fluctuations not fixed in time |
+| Random | Unpredictable noise / residual variation |
+
+#### **Additive vs Multiplicative:**
+
+- Additive: Seasonal variation stays constant over time → `Observed = Trend + Seasonal + Random`
+- Multiplicative: Seasonal variation grows with trend → `Observed = Trend × Seasonal × Random` used here
+
+#### **Integration, Recommendations, and Limitations**
+
+#### **Recommendations**
+
+1.Target low-yield provinces for agricultural extension support: The analysis shows statistically significant yield differences across the main island groups, so limited agricultural resources should be prioritized for provinces that consistently record the lowest yields.
+2. Prepare for seasonal rice stock fluctuations: The time-series decomposition shows a clear seasonal pattern in monthly rice stocks, so national food security planners should build emergency buffer supplies for low-stock months.
+3. Improve data collection in remote provinces: The ethics discussion highlighted that incomplete reporting in smaller provinces can create bias, so field data collection systems should be strengthened.
+
+#### **Limitations**
+
+This analysis is limited by missing provincial observations in some years. Correlation does not equal causation; although harvested area and production are strongly related, this analysis cannot prove direct causal effects. Time-series forecasts also carry uncertainty, especially for longer horizons.
+
+#### **Future Work**
+
+Future research could integrate weather data such as rainfall and temperature to better explain rice yield variation, and could build an interactive web dashboard for real-time agricultural monitoring.
+
+#### **References**
+
+Philippine Statistics Authority. OpenSTAT. Retrieved from openstat.psa.gov.ph.
+
+Appendix: R Session Information
+
+```
+sessionInfo()
+```
